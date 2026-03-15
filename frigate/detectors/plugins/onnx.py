@@ -12,6 +12,7 @@ from frigate.detectors.detector_config import (
 )
 from frigate.util.model import (
     post_process_dfine,
+    post_process_dfine_batch,
     post_process_rfdetr,
     post_process_yolo,
     post_process_yolox,
@@ -63,14 +64,19 @@ class ONNXDetector(DetectionApi):
 
     def detect_raw(self, tensor_input: np.ndarray):
         if self.onnx_model_type == ModelTypeEnum.dfine:
+            batch_size = tensor_input.shape[0]
             tensor_output = self.runner.run(
                 {
                     "images": tensor_input,
                     "orig_target_sizes": np.array(
-                        [[self.height, self.width]], dtype=np.int64
+                        [[self.height, self.width]] * batch_size, dtype=np.int64
                     ),
                 }
             )
+            if batch_size > 1:
+                return post_process_dfine_batch(
+                    tensor_output, self.width, self.height, batch_size
+                )
             return post_process_dfine(tensor_output, self.width, self.height)
 
         model_input_name = self.runner.get_input_names()[0]

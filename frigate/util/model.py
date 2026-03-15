@@ -16,12 +16,18 @@ logger = logging.getLogger(__name__)
 ### Post Processing
 
 
-def post_process_dfine(
-    tensor_output: np.ndarray, width: int, height: int
+def _post_process_dfine_single(
+    class_ids: np.ndarray,
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    width: int,
+    height: int,
 ) -> np.ndarray:
-    class_ids = tensor_output[0][tensor_output[2] > 0.4]
-    boxes = tensor_output[1][tensor_output[2] > 0.4]
-    scores = tensor_output[2][tensor_output[2] > 0.4]
+    """Post-process a single batch item from D-FINE output."""
+    mask = scores > 0.4
+    class_ids = class_ids[mask]
+    boxes = boxes[mask]
+    scores = scores[mask]
 
     input_shape = np.array([height, width, height, width])
     boxes = np.divide(boxes, input_shape, dtype=np.float32)
@@ -44,6 +50,35 @@ def post_process_dfine(
         ]
 
     return detections
+
+
+def post_process_dfine(
+    tensor_output: np.ndarray, width: int, height: int
+) -> np.ndarray:
+    return _post_process_dfine_single(
+        tensor_output[0].reshape(-1),
+        tensor_output[1].reshape(-1, 4),
+        tensor_output[2].reshape(-1),
+        width,
+        height,
+    )
+
+
+def post_process_dfine_batch(
+    tensor_output: list[np.ndarray], width: int, height: int, batch_size: int
+) -> list[np.ndarray]:
+    """Post-process batched D-FINE output. Returns list of (20,6) arrays, one per batch item."""
+    results = []
+    for i in range(batch_size):
+        detections = _post_process_dfine_single(
+            tensor_output[0][i],
+            tensor_output[1][i],
+            tensor_output[2][i],
+            width,
+            height,
+        )
+        results.append(detections)
+    return results
 
 
 def post_process_rfdetr(tensor_output: list[np.ndarray, np.ndarray]) -> np.ndarray:

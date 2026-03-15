@@ -100,6 +100,11 @@ class LocalObjectDetector(BaseLocalDetector):
         tensor_input = self._transform_input(tensor_input)
         return self.detect_api.detect_raw(tensor_input=tensor_input)
 
+    def detect_raw_batch(self, tensor_input: np.ndarray):
+        """Run batched detection. tensor_input shape: (N, H, W, 3)."""
+        tensor_input = self._transform_input(tensor_input)
+        return self.detect_api.detect_raw(tensor_input=tensor_input)
+
 
 class AsyncLocalObjectDetector(BaseLocalDetector):
     def async_send_input(self, tensor_input: np.ndarray, connection_id: str):
@@ -136,6 +141,11 @@ class DetectorRunner(FrigateProcess):
         out_np = np.ndarray((20, 6), dtype=np.float32, buffer=out_shm.buf)
         self.outputs[name] = {"shm": out_shm, "np": out_np}
 
+    def create_batch_output_shm(self, name: str, max_batch: int):
+        out_shm = UntrackedSharedMemory(name=f"out-{name}", create=False)
+        out_np = np.ndarray((max_batch * 20, 6), dtype=np.float32, buffer=out_shm.buf)
+        self.outputs[name] = {"shm": out_shm, "np": out_np}
+
     def run(self) -> None:
         self.pre_run_setup(self.config.logger)
 
@@ -148,13 +158,21 @@ class DetectorRunner(FrigateProcess):
 
         while not self.stop_event.is_set():
             try:
-                connection_id = self.detection_queue.get(timeout=1)
+                queue_item = self.detection_queue.get(timeout=1)
             except queue.Empty:
                 continue
+
+            # Support batch requests: (connection_id, batch_size) or just connection_id
+            if isinstance(queue_item, tuple):
+                connection_id, batch_size = queue_item
+            else:
+                connection_id = queue_item
+                batch_size = 1
+
             input_frame = frame_manager.get(
                 connection_id,
                 (
-                    1,
+                    batch_size,
                     self.detector_config.model.height,
                     self.detector_config.model.width,
                     3,
@@ -167,14 +185,27 @@ class DetectorRunner(FrigateProcess):
 
             # detect and send the output
             self.start_time.value = datetime.datetime.now().timestamp()
-            detections = object_detector.detect_raw(input_frame)
-            duration = datetime.datetime.now().timestamp() - self.start_time.value
-            frame_manager.close(connection_id)
+            if batch_size > 1:
+                batch_results = object_detector.detect_raw_batch(input_frame)
+                duration = datetime.datetime.now().timestamp() - self.start_time.value
+                frame_manager.close(connection_id)
 
-            if connection_id not in self.outputs:
-                self.create_output_shm(connection_id)
+                if connection_id not in self.outputs:
+                    self.create_batch_output_shm(connection_id, batch_size)
 
-            self.outputs[connection_id]["np"][:] = detections[:]
+                # Stack batch results into output SHM: (batch_size * 20, 6)
+                for i, detections in enumerate(batch_results):
+                    self.outputs[connection_id]["np"][i * 20 : (i + 1) * 20] = detections
+            else:
+                detections = object_detector.detect_raw(input_frame)
+                duration = datetime.datetime.now().timestamp() - self.start_time.value
+                frame_manager.close(connection_id)
+
+                if connection_id not in self.outputs:
+                    self.create_output_shm(connection_id)
+
+                self.outputs[connection_id]["np"][:] = detections[:]
+
             detector_publisher.publish(connection_id)
             self.start_time.value = 0.0
 
@@ -382,21 +413,33 @@ class RemoteObjectDetector:
         detection_queue: Queue,
         model_config: ModelConfig,
         stop_event: MpEvent,
+        max_batch: int = 1,
     ):
         self.labels = labels
         self.name = name
         self.fps = EventsPerSecond()
         self.detection_queue = detection_queue
         self.stop_event = stop_event
+        self.max_batch = max_batch
         self.shm = UntrackedSharedMemory(name=self.name, create=False)
         self.np_shm = np.ndarray(
-            (1, model_config.height, model_config.width, 3),
+            (max_batch, model_config.height, model_config.width, 3),
             dtype=np.uint8,
             buffer=self.shm.buf,
         )
         self.out_shm = UntrackedSharedMemory(name=f"out-{self.name}", create=False)
-        self.out_np_shm = np.ndarray((20, 6), dtype=np.float32, buffer=self.out_shm.buf)
+        self.out_np_shm = np.ndarray(
+            (max_batch * 20, 6), dtype=np.float32, buffer=self.out_shm.buf
+        )
         self.detector_subscriber = ObjectDetectorSubscriber(name)
+
+    def _drain_stale(self):
+        """Drain stale detection results from ZMQ buffer."""
+        while True:
+            try:
+                self.detector_subscriber.socket.recv_string(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                break
 
     def detect(self, tensor_input, threshold=0.4):
         detections = []
@@ -404,17 +447,10 @@ class RemoteObjectDetector:
         if self.stop_event.is_set():
             return detections
 
-        # Drain any stale detection results from the ZMQ buffer before making a new request
-        # This prevents reading detection results from a previous request
-        # NOTE: This should never happen, but can in some rare cases
-        while True:
-            try:
-                self.detector_subscriber.socket.recv_string(flags=zmq.NOBLOCK)
-            except zmq.Again:
-                break
+        self._drain_stale()
 
         # copy input to shared memory
-        self.np_shm[:] = tensor_input[:]
+        self.np_shm[0:1] = tensor_input[:]
         self.detection_queue.put(self.name)
         result = self.detector_subscriber.check_for_update()
 
@@ -422,7 +458,7 @@ class RemoteObjectDetector:
         if result is None:
             return detections
 
-        for d in self.out_np_shm:
+        for d in self.out_np_shm[:20]:
             if d[1] < threshold:
                 break
             detections.append(
@@ -430,6 +466,42 @@ class RemoteObjectDetector:
             )
         self.fps.update()
         return detections
+
+    def detect_batch(self, tensor_inputs: list[np.ndarray], threshold=0.4):
+        """Run batched detection. Returns list of detection lists, one per input.
+
+        Each tensor_input should be shape (1, H, W, 3).
+        """
+        if self.stop_event.is_set():
+            return [[] for _ in tensor_inputs]
+
+        batch_size = len(tensor_inputs)
+
+        self._drain_stale()
+
+        # copy all inputs to shared memory
+        for i, tensor_input in enumerate(tensor_inputs):
+            self.np_shm[i : i + 1] = tensor_input[:]
+
+        self.detection_queue.put((self.name, batch_size))
+        result = self.detector_subscriber.check_for_update()
+
+        if result is None:
+            return [[] for _ in tensor_inputs]
+
+        # Parse per-batch-item results from output SHM
+        all_detections = []
+        for i in range(batch_size):
+            detections = []
+            for d in self.out_np_shm[i * 20 : (i + 1) * 20]:
+                if d[1] < threshold:
+                    break
+                detections.append(
+                    (self.labels[int(d[0])], float(d[1]), (d[2], d[3], d[4], d[5]))
+                )
+            all_detections.append(detections)
+        self.fps.update()
+        return all_detections
 
     def cleanup(self):
         self.detector_subscriber.stop()

@@ -123,6 +123,11 @@ class CameraMaintainer(threading.Thread):
             )
 
             try:
+                from frigate.video import load_tile_config
+
+                tile_configs = load_tile_config()
+                max_batch = max(1, len(tile_configs.get(name, [])))
+
                 largest_frame = max(
                     [
                         det.model.height * det.model.width * 3
@@ -131,11 +136,15 @@ class CameraMaintainer(threading.Thread):
                         for det in self.config.detectors.values()
                     ]
                 )
-                UntrackedSharedMemory(name=f"out-{name}", create=True, size=20 * 6 * 4)
+                UntrackedSharedMemory(
+                    name=f"out-{name}",
+                    create=True,
+                    size=max_batch * 20 * 6 * 4,
+                )
                 UntrackedSharedMemory(
                     name=name,
                     create=True,
-                    size=largest_frame,
+                    size=largest_frame * max_batch,
                 )
             except FileExistsError:
                 pass

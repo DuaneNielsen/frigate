@@ -350,7 +350,12 @@ class FrigateApp:
         )
 
     def start_detectors(self) -> None:
+        from frigate.video import load_tile_config
+
+        tile_configs = load_tile_config()
+
         for name in self.config.cameras.keys():
+            max_batch = max(1, len(tile_configs.get(name, [])))
             try:
                 largest_frame = max(
                     [
@@ -363,14 +368,16 @@ class FrigateApp:
                 shm_in = UntrackedSharedMemory(
                     name=name,
                     create=True,
-                    size=largest_frame,
+                    size=largest_frame * max_batch,
                 )
             except FileExistsError:
                 shm_in = UntrackedSharedMemory(name=name)
 
             try:
                 shm_out = UntrackedSharedMemory(
-                    name=f"out-{name}", create=True, size=20 * 6 * 4
+                    name=f"out-{name}",
+                    create=True,
+                    size=max_batch * 20 * 6 * 4,
                 )
             except FileExistsError:
                 shm_out = UntrackedSharedMemory(name=f"out-{name}")

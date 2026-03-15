@@ -161,6 +161,54 @@ def detect_tile(
     return detections
 
 
+def detect_tiles_batch(
+    detect_config,
+    object_detector,
+    frame,
+    model_config,
+    tiles,
+    objects_to_track,
+    object_filters,
+):
+    """Run batched detection on all tiles in a single inference pass.
+
+    Creates tensor inputs for all tiles, sends them as a batch to the detector,
+    and remaps per-tile detections back to full-frame coordinates.
+    """
+    # Build tensor inputs for all tiles
+    tensor_inputs = [
+        create_tile_tensor_input(frame, model_config, tile) for tile in tiles
+    ]
+
+    # Batched inference: all tiles in one GPU pass
+    batch_results = object_detector.detect_batch(tensor_inputs)
+
+    # Remap per-tile detections to full-frame coordinates
+    detections = []
+    for tile, tile_detections in zip(tiles, batch_results):
+        tx, ty, tw, th = tile
+        for d in tile_detections:
+            box = d[2]
+            x_min = int(max(0, box[1] * tw + tx))
+            y_min = int(max(0, box[0] * th + ty))
+            x_max = int(min(detect_config.width - 1, box[3] * tw + tx))
+            y_max = int(min(detect_config.height - 1, box[2] * th + ty))
+
+            if (x_min >= detect_config.width - 1) or (y_min >= detect_config.height - 1):
+                continue
+
+            width = x_max - x_min
+            height = y_max - y_min
+            area = width * height
+            ratio = width / max(1, height)
+            region = (tx, ty, tx + tw, ty + th)
+            det = (d[0], d[1], (x_min, y_min, x_max, y_max), area, ratio, region)
+            if is_object_filtered(det, objects_to_track, object_filters):
+                continue
+            detections.append(det)
+    return detections
+
+
 def stop_ffmpeg(ffmpeg_process: sp.Popen[Any], logger: logging.Logger):
     logger.info("Terminating the existing ffmpeg process...")
     ffmpeg_process.terminate()
@@ -854,12 +902,17 @@ class CameraTracker(FrigateProcess):
             name=self.config.name,
             ptz_metrics=self.ptz_metrics,
         )
+        all_tile_configs = load_tile_config()
+        camera_tiles = all_tile_configs.get(self.config.name, [])
+        max_batch = max(1, len(camera_tiles))
+
         object_detector = RemoteObjectDetector(
             self.config.name,
             self.labelmap,
             self.detection_queue,
             self.model_config,
             self.stop_event,
+            max_batch=max_batch,
         )
 
         object_tracker = NorfairTracker(self.config, self.ptz_metrics)
@@ -970,8 +1023,7 @@ def process_frames(
 
     region_min_size = get_min_region_size(model_config)
 
-    all_tile_configs = load_tile_config()
-    camera_tiles = all_tile_configs.get(camera_config.name, [])
+    camera_tiles = load_tile_config().get(camera_config.name, [])
 
     attributes_map = model_config.attributes_map
     all_attributes = model_config.all_attributes
@@ -1173,24 +1225,24 @@ def process_frames(
             ]
 
             # For cameras with tiles: when any region would trigger detection,
-            # run all configured tiles instead. Each tile is extracted, resized to
-            # detector input, and detections are remapped to full-frame coordinates.
+            # run all configured tiles in a single batched inference pass.
+            # Each tile is extracted, resized to detector input, batched together,
+            # and detections are remapped to full-frame coordinates.
             # reduce_detections() handles NMS across overlapping tiles.
             ran_detection = False
             if camera_tiles and regions:
                 ran_detection = True
-                for tile in camera_tiles:
-                    detections.extend(
-                        detect_tile(
-                            camera_config.detect,
-                            object_detector,
-                            frame,
-                            model_config,
-                            tile,
-                            camera_config.objects.track,
-                            camera_config.objects.filters,
-                        )
+                detections.extend(
+                    detect_tiles_batch(
+                        camera_config.detect,
+                        object_detector,
+                        frame,
+                        model_config,
+                        camera_tiles,
+                        camera_config.objects.track,
+                        camera_config.objects.filters,
                     )
+                )
             else:
                 ran_detection = len(regions) > 0
                 for region in regions:
