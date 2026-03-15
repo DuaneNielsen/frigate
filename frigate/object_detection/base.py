@@ -136,12 +136,7 @@ class DetectorRunner(FrigateProcess):
         self.detector_config = detector_config
         self.outputs: dict = {}
 
-    def create_output_shm(self, name: str):
-        out_shm = UntrackedSharedMemory(name=f"out-{name}", create=False)
-        out_np = np.ndarray((20, 6), dtype=np.float32, buffer=out_shm.buf)
-        self.outputs[name] = {"shm": out_shm, "np": out_np}
-
-    def create_batch_output_shm(self, name: str, max_batch: int):
+    def create_output_shm(self, name: str, max_batch: int = 1):
         out_shm = UntrackedSharedMemory(name=f"out-{name}", create=False)
         out_np = np.ndarray((max_batch * 20, 6), dtype=np.float32, buffer=out_shm.buf)
         self.outputs[name] = {"shm": out_shm, "np": out_np}
@@ -149,12 +144,17 @@ class DetectorRunner(FrigateProcess):
     def run(self) -> None:
         self.pre_run_setup(self.config.logger)
 
+        from frigate.video import load_tile_config
+
+        tile_configs = load_tile_config()
+
         frame_manager = SharedMemoryFrameManager()
         object_detector = LocalObjectDetector(detector_config=self.detector_config)
         detector_publisher = ObjectDetectorPublisher()
 
         for name in self.cameras:
-            self.create_output_shm(name)
+            max_batch = max(1, len(tile_configs.get(name, [])))
+            self.create_output_shm(name, max_batch)
 
         while not self.stop_event.is_set():
             try:
@@ -191,7 +191,7 @@ class DetectorRunner(FrigateProcess):
                 frame_manager.close(connection_id)
 
                 if connection_id not in self.outputs:
-                    self.create_batch_output_shm(connection_id, batch_size)
+                    self.create_output_shm(connection_id, batch_size)
 
                 # Stack batch results into output SHM: (batch_size * 20, 6)
                 for i, detections in enumerate(batch_results):
@@ -204,7 +204,7 @@ class DetectorRunner(FrigateProcess):
                 if connection_id not in self.outputs:
                     self.create_output_shm(connection_id)
 
-                self.outputs[connection_id]["np"][:] = detections[:]
+                self.outputs[connection_id]["np"][:20] = detections[:]
 
             detector_publisher.publish(connection_id)
             self.start_time.value = 0.0
