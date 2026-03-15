@@ -10,6 +10,7 @@ from multiprocessing.synchronize import Event as MpEvent
 from typing import Any
 
 import cv2
+import numpy as np
 
 from frigate.camera import CameraMetrics, PTZMetrics
 from frigate.comms.inter_process import InterProcessRequestor
@@ -40,6 +41,7 @@ from frigate.util.image import (
     FrameManager,
     SharedMemoryFrameManager,
     draw_box_with_label,
+    yuv_region_2_rgb,
 )
 from frigate.util.object import (
     create_tensor_input,
@@ -57,6 +59,106 @@ from frigate.util.process import FrigateProcess
 from frigate.util.time import get_tomorrow_at_time
 
 logger = logging.getLogger(__name__)
+
+
+def load_tile_config() -> dict[str, list[tuple[int, int, int, int]]]:
+    """Load per-camera tile definitions from /config/tiles.yml.
+
+    Each camera entry is a list of [x, y, w, h] bounding boxes in detect-resolution pixels.
+    Returns a dict mapping camera name to list of (x, y, w, h) tuples.
+    """
+    import yaml
+
+    tiles_path = "/config/tiles.yml"
+    try:
+        with open(tiles_path) as f:
+            raw = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+
+    config = {}
+    for cam_name, tile_list in raw.items():
+        if not isinstance(tile_list, list):
+            continue
+        tiles = []
+        for t in tile_list:
+            if isinstance(t, (list, tuple)) and len(t) == 4:
+                tiles.append(tuple(int(v) for v in t))
+        if tiles:
+            config[cam_name] = tiles
+            logger.info(
+                "Loaded %d tile(s) for camera %s: %s", len(tiles), cam_name, tiles
+            )
+    return config
+
+
+def create_tile_tensor_input(frame, model_config, tile):
+    """Extract a rectangular tile from a YUV frame, convert to RGB, resize to model input.
+
+    Uses yuv_region_2_rgb() with a square region enclosing the tile,
+    then crops to the actual tile bounds and resizes to the model's input dimensions.
+    """
+    tx, ty, tw, th = tile
+    sq_size = max(tw, th)
+    sq_size = (sq_size + 3) // 4 * 4
+    sq_x = max(0, tx + tw // 2 - sq_size // 2)
+    sq_y = max(0, ty + th // 2 - sq_size // 2)
+    square_region = (sq_x, sq_y, sq_x + sq_size, sq_y + sq_size)
+
+    rgb_square = yuv_region_2_rgb(frame, square_region)
+
+    local_x = tx - sq_x
+    local_y = ty - sq_y
+    rgb_tile = rgb_square[local_y : local_y + th, local_x : local_x + tw]
+
+    if rgb_tile.shape[:2] != (model_config.height, model_config.width):
+        rgb_tile = cv2.resize(
+            rgb_tile,
+            dsize=(model_config.width, model_config.height),
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+    return np.expand_dims(rgb_tile, axis=0)
+
+
+def detect_tile(
+    detect_config,
+    object_detector,
+    frame,
+    model_config,
+    tile,
+    objects_to_track,
+    object_filters,
+):
+    """Run detection on a rectangular tile and remap coords back to the full frame.
+
+    Like detect() but handles non-square tiles with separate x/y scaling.
+    """
+    tx, ty, tw, th = tile
+    tensor_input = create_tile_tensor_input(frame, model_config, tile)
+
+    detections = []
+    region_detections = object_detector.detect(tensor_input)
+    for d in region_detections:
+        box = d[2]
+        x_min = int(max(0, box[1] * tw + tx))
+        y_min = int(max(0, box[0] * th + ty))
+        x_max = int(min(detect_config.width - 1, box[3] * tw + tx))
+        y_max = int(min(detect_config.height - 1, box[2] * th + ty))
+
+        if (x_min >= detect_config.width - 1) or (y_min >= detect_config.height - 1):
+            continue
+
+        width = x_max - x_min
+        height = y_max - y_min
+        area = width * height
+        ratio = width / max(1, height)
+        region = (tx, ty, tx + tw, ty + th)
+        det = (d[0], d[1], (x_min, y_min, x_max, y_max), area, ratio, region)
+        if is_object_filtered(det, objects_to_track, object_filters):
+            continue
+        detections.append(det)
+    return detections
 
 
 def stop_ffmpeg(ffmpeg_process: sp.Popen[Any], logger: logging.Logger):
@@ -868,6 +970,9 @@ def process_frames(
 
     region_min_size = get_min_region_size(model_config)
 
+    all_tile_configs = load_tile_config()
+    camera_tiles = all_tile_configs.get(camera_config.name, [])
+
     attributes_map = model_config.attributes_map
     all_attributes = model_config.all_attributes
 
@@ -1067,23 +1172,44 @@ def process_frames(
                 if obj["id"] in stationary_object_ids
             ]
 
-            for region in regions:
-                detections.extend(
-                    detect(
-                        camera_config.detect,
-                        object_detector,
-                        frame,
-                        model_config,
-                        region,
-                        camera_config.objects.track,
-                        camera_config.objects.filters,
+            # For cameras with tiles: when any region would trigger detection,
+            # run all configured tiles instead. Each tile is extracted, resized to
+            # detector input, and detections are remapped to full-frame coordinates.
+            # reduce_detections() handles NMS across overlapping tiles.
+            ran_detection = False
+            if camera_tiles and regions:
+                ran_detection = True
+                for tile in camera_tiles:
+                    detections.extend(
+                        detect_tile(
+                            camera_config.detect,
+                            object_detector,
+                            frame,
+                            model_config,
+                            tile,
+                            camera_config.objects.track,
+                            camera_config.objects.filters,
+                        )
                     )
-                )
+            else:
+                ran_detection = len(regions) > 0
+                for region in regions:
+                    detections.extend(
+                        detect(
+                            camera_config.detect,
+                            object_detector,
+                            frame,
+                            model_config,
+                            region,
+                            camera_config.objects.track,
+                            camera_config.objects.filters,
+                        )
+                    )
 
             consolidated_detections = reduce_detections(frame_shape, detections)
 
             # if detection was run on this frame, consolidate
-            if len(regions) > 0:
+            if ran_detection:
                 tracked_detections = [
                     d for d in consolidated_detections if d[0] not in all_attributes
                 ]
